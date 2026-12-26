@@ -48,8 +48,8 @@ implement `pgx.ConnectTracer`, `pgx.BatchTracer`, `pgx.PrepareTracer`, or
 
 ```go
 config.ConnConfig.Tracer = pgxtrace.CompositeQueryTracer{
-    &pgxotel.QueryTracer{Name: "my-service"},  // all five interfaces
-    &myAuditLogger{},                           // QueryTracer only
+    pgxotel.New(pgxotel.WithScopeName("my-service")), // all five interfaces
+    &myAuditLogger{},                                 // QueryTracer only
 }
 ```
 

@@ -159,6 +159,33 @@ var _ = Describe("CompositeQueryTracer", func() {
 			t.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{})
 			Expect(log).To(Equal([]int{2, 1}))
 		})
+
+		It("skips nil elements without panicking across all tracer hooks", func() {
+			log := []int{}
+			m1 := &mockAllTracer{id: 1, endLog: &log}
+			m2 := &mockAllTracer{id: 2, endLog: &log}
+			t := pgxtrace.CompositeQueryTracer{nil, m1, nil, m2, nil}
+
+			res := t.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{})
+			Expect(res.Value(contextKey(1))).To(BeTrue())
+			Expect(res.Value(contextKey(2))).To(BeTrue())
+			Expect(func() { t.TraceQueryEnd(res, nil, pgx.TraceQueryEndData{}) }).NotTo(Panic())
+			Expect(log).To(Equal([]int{2, 1}))
+			Expect(m1.queryStartCalls).To(Equal(1))
+			Expect(m2.queryStartCalls).To(Equal(1))
+
+			Expect(func() {
+				c := t.TraceConnectStart(ctx, pgx.TraceConnectStartData{})
+				t.TraceConnectEnd(c, pgx.TraceConnectEndData{})
+				p := t.TracePrepareStart(ctx, nil, pgx.TracePrepareStartData{})
+				t.TracePrepareEnd(p, nil, pgx.TracePrepareEndData{})
+				b := t.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{})
+				t.TraceBatchQuery(b, nil, pgx.TraceBatchQueryData{})
+				t.TraceBatchEnd(b, nil, pgx.TraceBatchEndData{})
+				cf := t.TraceCopyFromStart(ctx, nil, pgx.TraceCopyFromStartData{})
+				t.TraceCopyFromEnd(cf, nil, pgx.TraceCopyFromEndData{})
+			}).NotTo(Panic())
+		})
 	})
 
 	// -------------------------------------------------------------------------

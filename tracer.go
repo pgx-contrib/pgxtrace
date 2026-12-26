@@ -65,6 +65,9 @@ func (t CompositeQueryTracer) TracePrepareEnd(ctx context.Context, conn *pgx.Con
 // TraceQueryStart implements pgx.QueryTracer.
 func (t CompositeQueryTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	for _, tracer := range t {
+		if tracer == nil {
+			continue
+		}
 		ctx = tracer.TraceQueryStart(ctx, conn, data)
 	}
 
@@ -74,6 +77,9 @@ func (t CompositeQueryTracer) TraceQueryStart(ctx context.Context, conn *pgx.Con
 // TraceQueryEnd implements pgx.QueryTracer.
 func (t CompositeQueryTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
 	for i := len(t) - 1; i >= 0; i-- {
+		if t[i] == nil {
+			continue
+		}
 		t[i].TraceQueryEnd(ctx, conn, data)
 	}
 }
