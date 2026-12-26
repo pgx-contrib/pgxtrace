@@ -2,22 +2,23 @@ package pgxtrace_test
 
 import (
 	"context"
+	"sync"
+	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/pgx-contrib/pgxtrace"
 )
 
-// contextKey is a private type used to verify context chaining.
 type contextKey int
 
-// mockQueryTracer implements only pgx.QueryTracer.
 type mockQueryTracer struct {
 	id         int
 	startCalls int
 	endCalls   int
-	endLog     *[]int // shared across instances to record End call order
+	endLog     *[]int
 }
 
 func (m *mockQueryTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
@@ -32,7 +33,27 @@ func (m *mockQueryTracer) TraceQueryEnd(_ context.Context, _ *pgx.Conn, _ pgx.Tr
 	}
 }
 
-// mockAllTracer implements all five pgx tracer interfaces.
+// mockConnectOnlyTracer implements only pgx.ConnectTracer (not pgx.QueryTracer).
+type mockConnectOnlyTracer struct {
+	id         int
+	startCalls int
+	endCalls   int
+	endLog     *[]int
+}
+
+func (m *mockConnectOnlyTracer) TraceConnectStart(ctx context.Context, _ pgx.TraceConnectStartData) context.Context {
+	m.startCalls++
+	return context.WithValue(ctx, contextKey(m.id), true)
+}
+
+func (m *mockConnectOnlyTracer) TraceConnectEnd(_ context.Context, _ pgx.TraceConnectEndData) {
+	m.endCalls++
+	if m.endLog != nil {
+		*m.endLog = append(*m.endLog, m.id)
+	}
+}
+
+// mockAllTracer implements all seven pgx and pgxpool tracer interfaces.
 type mockAllTracer struct {
 	id                 int
 	queryStartCalls    int
@@ -46,7 +67,10 @@ type mockAllTracer struct {
 	prepareEndCalls    int
 	copyFromStartCalls int
 	copyFromEndCalls   int
-	endLog             *[]int // shared across instances to record End call order
+	acquireStartCalls  int
+	acquireEndCalls    int
+	releaseCalls       int
+	endLog             *[]int
 }
 
 func (m *mockAllTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
@@ -113,261 +137,259 @@ func (m *mockAllTracer) TraceCopyFromEnd(_ context.Context, _ *pgx.Conn, _ pgx.T
 	}
 }
 
-var _ = Describe("CompositeQueryTracer", func() {
+func (m *mockAllTracer) TraceAcquireStart(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireStartData) context.Context {
+	m.acquireStartCalls++
+	return context.WithValue(ctx, contextKey(m.id), true)
+}
+
+func (m *mockAllTracer) TraceAcquireEnd(_ context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireEndData) {
+	m.acquireEndCalls++
+	if m.endLog != nil {
+		*m.endLog = append(*m.endLog, m.id)
+	}
+}
+
+func (m *mockAllTracer) TraceRelease(_ *pgxpool.Pool, _ pgxpool.TraceReleaseData) {
+	m.releaseCalls++
+}
+
+type noopQueryTracer struct{}
+
+func (noopQueryTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	return ctx
+}
+
+func (noopQueryTracer) TraceQueryEnd(_ context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {}
+
+var _ = Describe("CompositeTracer", func() {
 	var ctx context.Context
 
 	BeforeEach(func() {
 		ctx = context.Background()
 	})
 
-	// -------------------------------------------------------------------------
 	Describe("TraceQueryStart / TraceQueryEnd", func() {
 		It("empty composite returns the same context without panic", func() {
-			t := pgxtrace.CompositeQueryTracer{}
+			t := pgxtrace.New()
 			result := t.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{})
 			Expect(result).To(Equal(ctx))
 			Expect(func() { t.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{}) }).NotTo(Panic())
 		})
 
-		It("single tracer: TraceQueryStart and TraceQueryEnd each called once", func() {
-			m := &mockQueryTracer{id: 1}
-			t := pgxtrace.CompositeQueryTracer{m}
-			t.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{})
-			t.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{})
-			Expect(m.startCalls).To(Equal(1))
-			Expect(m.endCalls).To(Equal(1))
+		It("nil receiver is safe across all hooks", func() {
+			var t *pgxtrace.CompositeTracer
+			Expect(t.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{})).To(Equal(ctx))
+			Expect(func() {
+				t.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{})
+				t.TraceConnectStart(ctx, pgx.TraceConnectStartData{})
+				t.TraceConnectEnd(ctx, pgx.TraceConnectEndData{})
+				t.TracePrepareStart(ctx, nil, pgx.TracePrepareStartData{})
+				t.TracePrepareEnd(ctx, nil, pgx.TracePrepareEndData{})
+				t.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{})
+				t.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{})
+				t.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{})
+				t.TraceCopyFromStart(ctx, nil, pgx.TraceCopyFromStartData{})
+				t.TraceCopyFromEnd(ctx, nil, pgx.TraceCopyFromEndData{})
+				t.TraceAcquireStart(ctx, nil, pgxpool.TraceAcquireStartData{})
+				t.TraceAcquireEnd(ctx, nil, pgxpool.TraceAcquireEndData{})
+				t.TraceRelease(nil, pgxpool.TraceReleaseData{})
+			}).NotTo(Panic())
 		})
 
-		It("multiple tracers: all called and contexts chained in order", func() {
-			m1 := &mockQueryTracer{id: 1}
-			m2 := &mockQueryTracer{id: 2}
-			t := pgxtrace.CompositeQueryTracer{m1, m2}
-			result := t.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{})
-			Expect(m1.startCalls).To(Equal(1))
-			Expect(m2.startCalls).To(Equal(1))
-			// Both sentinel values must be present in the chained context.
-			Expect(result.Value(contextKey(1))).To(BeTrue())
-			Expect(result.Value(contextKey(2))).To(BeTrue())
-		})
-
-		It("multiple tracers: End called in reverse (LIFO) order", func() {
+		It("multiple tracers: all called, contexts chained in order, End in LIFO order", func() {
 			log := []int{}
 			m1 := &mockQueryTracer{id: 1, endLog: &log}
 			m2 := &mockQueryTracer{id: 2, endLog: &log}
-			t := pgxtrace.CompositeQueryTracer{m1, m2}
-			t.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{})
-			t.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{})
+			t := pgxtrace.New(m1, m2)
+
+			result := t.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{})
+			t.TraceQueryEnd(result, nil, pgx.TraceQueryEndData{})
+
+			Expect(m1.startCalls).To(Equal(1))
+			Expect(m2.startCalls).To(Equal(1))
+			Expect(result.Value(contextKey(1))).To(BeTrue())
+			Expect(result.Value(contextKey(2))).To(BeTrue())
 			Expect(log).To(Equal([]int{2, 1}))
 		})
 
-		It("skips nil elements without panicking across all tracer hooks", func() {
+		It("skips nil elements without panicking and copies caller slice defensively", func() {
 			log := []int{}
 			m1 := &mockAllTracer{id: 1, endLog: &log}
 			m2 := &mockAllTracer{id: 2, endLog: &log}
-			t := pgxtrace.CompositeQueryTracer{nil, m1, nil, m2, nil}
+			input := []any{nil, m1, nil, m2, nil}
+			t := pgxtrace.New(input...)
+			input[1] = nil // mutating caller slice must not affect CompositeTracer
 
 			res := t.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{})
+			t.TraceQueryEnd(res, nil, pgx.TraceQueryEndData{})
 			Expect(res.Value(contextKey(1))).To(BeTrue())
 			Expect(res.Value(contextKey(2))).To(BeTrue())
-			Expect(func() { t.TraceQueryEnd(res, nil, pgx.TraceQueryEndData{}) }).NotTo(Panic())
 			Expect(log).To(Equal([]int{2, 1}))
-			Expect(m1.queryStartCalls).To(Equal(1))
-			Expect(m2.queryStartCalls).To(Equal(1))
-
-			Expect(func() {
-				c := t.TraceConnectStart(ctx, pgx.TraceConnectStartData{})
-				t.TraceConnectEnd(c, pgx.TraceConnectEndData{})
-				p := t.TracePrepareStart(ctx, nil, pgx.TracePrepareStartData{})
-				t.TracePrepareEnd(p, nil, pgx.TracePrepareEndData{})
-				b := t.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{})
-				t.TraceBatchQuery(b, nil, pgx.TraceBatchQueryData{})
-				t.TraceBatchEnd(b, nil, pgx.TraceBatchEndData{})
-				cf := t.TraceCopyFromStart(ctx, nil, pgx.TraceCopyFromStartData{})
-				t.TraceCopyFromEnd(cf, nil, pgx.TraceCopyFromEndData{})
-			}).NotTo(Panic())
 		})
 	})
 
-	// -------------------------------------------------------------------------
 	Describe("TraceConnectStart / TraceConnectEnd", func() {
-		It("tracer not implementing ConnectTracer is skipped", func() {
-			m := &mockQueryTracer{id: 1}
-			t := pgxtrace.CompositeQueryTracer{m}
-			result := t.TraceConnectStart(ctx, pgx.TraceConnectStartData{})
-			Expect(result).To(Equal(ctx))
-			t.TraceConnectEnd(ctx, pgx.TraceConnectEndData{})
-			// QueryTracer methods must not have been called.
-			Expect(m.startCalls).To(Equal(0))
-		})
-
-		It("tracer implementing ConnectTracer is called", func() {
-			m := &mockAllTracer{id: 1}
-			t := pgxtrace.CompositeQueryTracer{m}
-			result := t.TraceConnectStart(ctx, pgx.TraceConnectStartData{})
-			t.TraceConnectEnd(result, pgx.TraceConnectEndData{})
-			Expect(m.connectStartCalls).To(Equal(1))
-			Expect(m.connectEndCalls).To(Equal(1))
-		})
-
-		It("multiple full tracers: contexts chained", func() {
-			m1 := &mockAllTracer{id: 1}
-			m2 := &mockAllTracer{id: 2}
-			t := pgxtrace.CompositeQueryTracer{m1, m2}
-			result := t.TraceConnectStart(ctx, pgx.TraceConnectStartData{})
-			Expect(result.Value(contextKey(1))).To(BeTrue())
-			Expect(result.Value(contextKey(2))).To(BeTrue())
-		})
-
-		It("multiple full tracers: End called in reverse (LIFO) order", func() {
+		It("supports standalone ConnectTracer without QueryTracer", func() {
 			log := []int{}
-			m1 := &mockAllTracer{id: 1, endLog: &log}
+			m1 := &mockConnectOnlyTracer{id: 1, endLog: &log}
 			m2 := &mockAllTracer{id: 2, endLog: &log}
-			t := pgxtrace.CompositeQueryTracer{m1, m2}
-			t.TraceConnectEnd(ctx, pgx.TraceConnectEndData{})
+			t := pgxtrace.New(m1, m2)
+
+			res := t.TraceConnectStart(ctx, pgx.TraceConnectStartData{})
+			t.TraceConnectEnd(res, pgx.TraceConnectEndData{})
+
+			Expect(m1.startCalls).To(Equal(1))
+			Expect(m1.endCalls).To(Equal(1))
+			Expect(m2.connectStartCalls).To(Equal(1))
+			Expect(res.Value(contextKey(1))).To(BeTrue())
+			Expect(res.Value(contextKey(2))).To(BeTrue())
 			Expect(log).To(Equal([]int{2, 1}))
 		})
 	})
 
-	// -------------------------------------------------------------------------
 	Describe("TracePrepareStart / TracePrepareEnd", func() {
-		It("tracer not implementing PrepareTracer is skipped", func() {
-			m := &mockQueryTracer{id: 1}
-			t := pgxtrace.CompositeQueryTracer{m}
-			result := t.TracePrepareStart(ctx, nil, pgx.TracePrepareStartData{})
-			Expect(result).To(Equal(ctx))
-			t.TracePrepareEnd(ctx, nil, pgx.TracePrepareEndData{})
-			Expect(m.startCalls).To(Equal(0))
-		})
-
-		It("tracer implementing PrepareTracer is called", func() {
-			m := &mockAllTracer{id: 1}
-			t := pgxtrace.CompositeQueryTracer{m}
-			result := t.TracePrepareStart(ctx, nil, pgx.TracePrepareStartData{})
-			t.TracePrepareEnd(result, nil, pgx.TracePrepareEndData{})
-			Expect(m.prepareStartCalls).To(Equal(1))
-			Expect(m.prepareEndCalls).To(Equal(1))
-		})
-
-		It("multiple full tracers: contexts chained", func() {
-			m1 := &mockAllTracer{id: 1}
-			m2 := &mockAllTracer{id: 2}
-			t := pgxtrace.CompositeQueryTracer{m1, m2}
-			result := t.TracePrepareStart(ctx, nil, pgx.TracePrepareStartData{})
-			Expect(result.Value(contextKey(1))).To(BeTrue())
-			Expect(result.Value(contextKey(2))).To(BeTrue())
-		})
-
-		It("multiple full tracers: End called in reverse (LIFO) order", func() {
+		It("chains contexts and calls End in LIFO order", func() {
 			log := []int{}
 			m1 := &mockAllTracer{id: 1, endLog: &log}
 			m2 := &mockAllTracer{id: 2, endLog: &log}
-			t := pgxtrace.CompositeQueryTracer{m1, m2}
-			t.TracePrepareEnd(ctx, nil, pgx.TracePrepareEndData{})
+			t := pgxtrace.New(m1, m2)
+
+			res := t.TracePrepareStart(ctx, nil, pgx.TracePrepareStartData{})
+			t.TracePrepareEnd(res, nil, pgx.TracePrepareEndData{})
+
+			Expect(res.Value(contextKey(1))).To(BeTrue())
+			Expect(res.Value(contextKey(2))).To(BeTrue())
 			Expect(log).To(Equal([]int{2, 1}))
 		})
 	})
 
-	// -------------------------------------------------------------------------
 	Describe("TraceBatchStart / TraceBatchQuery / TraceBatchEnd", func() {
-		It("tracer not implementing BatchTracer is skipped", func() {
-			m := &mockQueryTracer{id: 1}
-			t := pgxtrace.CompositeQueryTracer{m}
-			result := t.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{})
-			Expect(result).To(Equal(ctx))
-			t.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{})
-			t.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{})
-			Expect(m.startCalls).To(Equal(0))
-		})
-
-		It("tracer implementing BatchTracer is called", func() {
-			m := &mockAllTracer{id: 1}
-			t := pgxtrace.CompositeQueryTracer{m}
-			result := t.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{})
-			t.TraceBatchQuery(result, nil, pgx.TraceBatchQueryData{})
-			t.TraceBatchEnd(result, nil, pgx.TraceBatchEndData{})
-			Expect(m.batchStartCalls).To(Equal(1))
-			Expect(m.batchQueryCalls).To(Equal(1))
-			Expect(m.batchEndCalls).To(Equal(1))
-		})
-
-		It("multiple full tracers: contexts chained", func() {
-			m1 := &mockAllTracer{id: 1}
-			m2 := &mockAllTracer{id: 2}
-			t := pgxtrace.CompositeQueryTracer{m1, m2}
-			result := t.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{})
-			Expect(result.Value(contextKey(1))).To(BeTrue())
-			Expect(result.Value(contextKey(2))).To(BeTrue())
-		})
-
-		It("multiple full tracers: End called in reverse (LIFO) order", func() {
+		It("chains contexts, calls BatchQuery, and calls End in LIFO order", func() {
 			log := []int{}
 			m1 := &mockAllTracer{id: 1, endLog: &log}
 			m2 := &mockAllTracer{id: 2, endLog: &log}
-			t := pgxtrace.CompositeQueryTracer{m1, m2}
-			t.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{})
+			t := pgxtrace.New(m1, m2)
+
+			res := t.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{})
+			t.TraceBatchQuery(res, nil, pgx.TraceBatchQueryData{})
+			t.TraceBatchEnd(res, nil, pgx.TraceBatchEndData{})
+
+			Expect(m1.batchQueryCalls).To(Equal(1))
+			Expect(m2.batchQueryCalls).To(Equal(1))
+			Expect(res.Value(contextKey(1))).To(BeTrue())
+			Expect(res.Value(contextKey(2))).To(BeTrue())
 			Expect(log).To(Equal([]int{2, 1}))
 		})
 	})
 
-	// -------------------------------------------------------------------------
 	Describe("TraceCopyFromStart / TraceCopyFromEnd", func() {
-		It("tracer not implementing CopyFromTracer is skipped", func() {
-			m := &mockQueryTracer{id: 1}
-			t := pgxtrace.CompositeQueryTracer{m}
-			result := t.TraceCopyFromStart(ctx, nil, pgx.TraceCopyFromStartData{})
-			Expect(result).To(Equal(ctx))
-			t.TraceCopyFromEnd(ctx, nil, pgx.TraceCopyFromEndData{})
-			Expect(m.startCalls).To(Equal(0))
-		})
-
-		It("tracer implementing CopyFromTracer is called", func() {
-			m := &mockAllTracer{id: 1}
-			t := pgxtrace.CompositeQueryTracer{m}
-			result := t.TraceCopyFromStart(ctx, nil, pgx.TraceCopyFromStartData{})
-			t.TraceCopyFromEnd(result, nil, pgx.TraceCopyFromEndData{})
-			Expect(m.copyFromStartCalls).To(Equal(1))
-			Expect(m.copyFromEndCalls).To(Equal(1))
-		})
-
-		It("multiple full tracers: contexts chained", func() {
-			m1 := &mockAllTracer{id: 1}
-			m2 := &mockAllTracer{id: 2}
-			t := pgxtrace.CompositeQueryTracer{m1, m2}
-			result := t.TraceCopyFromStart(ctx, nil, pgx.TraceCopyFromStartData{})
-			Expect(result.Value(contextKey(1))).To(BeTrue())
-			Expect(result.Value(contextKey(2))).To(BeTrue())
-		})
-
-		It("multiple full tracers: End called in reverse (LIFO) order", func() {
+		It("chains contexts and calls End in LIFO order", func() {
 			log := []int{}
 			m1 := &mockAllTracer{id: 1, endLog: &log}
 			m2 := &mockAllTracer{id: 2, endLog: &log}
-			t := pgxtrace.CompositeQueryTracer{m1, m2}
-			t.TraceCopyFromEnd(ctx, nil, pgx.TraceCopyFromEndData{})
+			t := pgxtrace.New(m1, m2)
+
+			res := t.TraceCopyFromStart(ctx, nil, pgx.TraceCopyFromStartData{})
+			t.TraceCopyFromEnd(res, nil, pgx.TraceCopyFromEndData{})
+
+			Expect(res.Value(contextKey(1))).To(BeTrue())
+			Expect(res.Value(contextKey(2))).To(BeTrue())
 			Expect(log).To(Equal([]int{2, 1}))
 		})
 	})
 
-	// -------------------------------------------------------------------------
-	Describe("interface compliance", func() {
-		It("satisfies pgx.QueryTracer", func() {
-			var _ pgx.QueryTracer = pgxtrace.CompositeQueryTracer(nil)
+	Describe("TraceAcquireStart / TraceAcquireEnd / TraceRelease", func() {
+		It("chains acquire contexts, calls AcquireEnd in LIFO order, and dispatches Release", func() {
+			log := []int{}
+			m1 := &mockAllTracer{id: 1, endLog: &log}
+			m2 := &mockAllTracer{id: 2, endLog: &log}
+			t := pgxtrace.New(m1, m2)
+
+			res := t.TraceAcquireStart(ctx, nil, pgxpool.TraceAcquireStartData{})
+			t.TraceAcquireEnd(res, nil, pgxpool.TraceAcquireEndData{})
+			t.TraceRelease(nil, pgxpool.TraceReleaseData{})
+
+			Expect(res.Value(contextKey(1))).To(BeTrue())
+			Expect(res.Value(contextKey(2))).To(BeTrue())
+			Expect(log).To(Equal([]int{2, 1}))
+			Expect(m1.releaseCalls).To(Equal(1))
+			Expect(m2.releaseCalls).To(Equal(1))
+		})
+	})
+
+	Describe("WithInternalQuery / IsInternalQuery", func() {
+		It("reports false for nil or unmarked context and true when marked", func() {
+			Expect(pgxtrace.IsInternalQuery(nil)).To(BeFalse())
+			Expect(pgxtrace.IsInternalQuery(ctx)).To(BeFalse())
+
+			internal := pgxtrace.WithInternalQuery(ctx)
+			Expect(pgxtrace.IsInternalQuery(internal)).To(BeTrue())
+			Expect(pgxtrace.IsInternalQuery(pgxtrace.WithInternalQuery(nil))).To(BeTrue())
 		})
 
-		It("satisfies pgx.BatchTracer", func() {
-			var _ pgx.BatchTracer = pgxtrace.CompositeQueryTracer(nil)
-		})
+		It("suppresses dispatch across all context-bearing hooks when marked internal", func() {
+			m := &mockAllTracer{id: 1}
+			t := pgxtrace.New(m)
+			internal := pgxtrace.WithInternalQuery(ctx)
 
-		It("satisfies pgx.ConnectTracer", func() {
-			var _ pgx.ConnectTracer = pgxtrace.CompositeQueryTracer(nil)
-		})
+			Expect(t.TraceQueryStart(internal, nil, pgx.TraceQueryStartData{})).To(Equal(internal))
+			t.TraceQueryEnd(internal, nil, pgx.TraceQueryEndData{})
+			Expect(t.TraceConnectStart(internal, pgx.TraceConnectStartData{})).To(Equal(internal))
+			t.TraceConnectEnd(internal, pgx.TraceConnectEndData{})
+			Expect(t.TracePrepareStart(internal, nil, pgx.TracePrepareStartData{})).To(Equal(internal))
+			t.TracePrepareEnd(internal, nil, pgx.TracePrepareEndData{})
+			Expect(t.TraceBatchStart(internal, nil, pgx.TraceBatchStartData{})).To(Equal(internal))
+			t.TraceBatchQuery(internal, nil, pgx.TraceBatchQueryData{})
+			t.TraceBatchEnd(internal, nil, pgx.TraceBatchEndData{})
+			Expect(t.TraceCopyFromStart(internal, nil, pgx.TraceCopyFromStartData{})).To(Equal(internal))
+			t.TraceCopyFromEnd(internal, nil, pgx.TraceCopyFromEndData{})
+			Expect(t.TraceAcquireStart(internal, nil, pgxpool.TraceAcquireStartData{})).To(Equal(internal))
+			t.TraceAcquireEnd(internal, nil, pgxpool.TraceAcquireEndData{})
 
-		It("satisfies pgx.PrepareTracer", func() {
-			var _ pgx.PrepareTracer = pgxtrace.CompositeQueryTracer(nil)
+			Expect(m.queryStartCalls).To(Equal(0))
+			Expect(m.queryEndCalls).To(Equal(0))
+			Expect(m.connectStartCalls).To(Equal(0))
+			Expect(m.connectEndCalls).To(Equal(0))
+			Expect(m.prepareStartCalls).To(Equal(0))
+			Expect(m.prepareEndCalls).To(Equal(0))
+			Expect(m.batchStartCalls).To(Equal(0))
+			Expect(m.batchQueryCalls).To(Equal(0))
+			Expect(m.batchEndCalls).To(Equal(0))
+			Expect(m.copyFromStartCalls).To(Equal(0))
+			Expect(m.copyFromEndCalls).To(Equal(0))
+			Expect(m.acquireStartCalls).To(Equal(0))
+			Expect(m.acquireEndCalls).To(Equal(0))
 		})
+	})
 
-		It("satisfies pgx.CopyFromTracer", func() {
-			var _ pgx.CopyFromTracer = pgxtrace.CompositeQueryTracer(nil)
+	Describe("concurrency", func() {
+		It("dispatches safely from concurrent goroutines", func() {
+			t := pgxtrace.New(noopQueryTracer{}, noopQueryTracer{})
+			var wg sync.WaitGroup
+			for range 16 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for range 100 {
+						c := t.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{})
+						t.TraceQueryEnd(c, nil, pgx.TraceQueryEndData{})
+					}
+				}()
+			}
+			wg.Wait()
 		})
 	})
 })
+
+func BenchmarkCompositeTracer_Query(b *testing.B) {
+	ctx := context.Background()
+	t := pgxtrace.New(noopQueryTracer{}, noopQueryTracer{}, noopQueryTracer{})
+	startData := pgx.TraceQueryStartData{SQL: "SELECT 1"}
+	endData := pgx.TraceQueryEndData{}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		c := t.TraceQueryStart(ctx, nil, startData)
+		t.TraceQueryEnd(c, nil, endData)
+	}
+}

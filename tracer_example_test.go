@@ -10,39 +10,40 @@ import (
 	"github.com/pgx-contrib/pgxtrace"
 )
 
-func ExampleCompositeQueryTracer() {
-	config, err := pgxpool.ParseConfig(os.Getenv("PGX_DATABASE_URL"))
+type auditTracer struct{}
+
+func (auditTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	return ctx
+}
+
+func (auditTracer) TraceQueryEnd(_ context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {}
+
+func ExampleNew() {
+	dsn := os.Getenv("PGX_DATABASE_URL")
+	if dsn == "" {
+		return
+	}
+
+	config, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		panic(err)
 	}
 
-	config.ConnConfig.Tracer = pgxtrace.CompositeQueryTracer{}
+	config.ConnConfig.Tracer = pgxtrace.New(
+		auditTracer{},
+		// Combine with pgxotel.New(...), pgxprom.NewQueryCollector(...),
+		// &tracelog.TraceLog{Logger: pgxslog.New(...)}, pgxprof.New(...), etc.
+	)
 
-	conn, err := pgxpool.NewWithConfig(context.TODO(), config)
+	pool, err := pgxpool.NewWithConfig(context.Background(), config)
 	if err != nil {
 		panic(err)
 	}
-	defer conn.Close()
+	defer pool.Close()
 
-	rows, err := conn.Query(context.TODO(), "SELECT * from customer")
-	if err != nil {
+	var n int
+	if err := pool.QueryRow(context.Background(), "SELECT 1").Scan(&n); err != nil {
 		panic(err)
 	}
-	// close the rows
-	defer rows.Close()
-
-	// Customer struct must be defined
-	type Customer struct {
-		FirstName string `db:"first_name"`
-		LastName  string `db:"last_name"`
-	}
-
-	for rows.Next() {
-		customer, err := pgx.RowToStructByName[Customer](rows)
-		if err != nil {
-			panic(err)
-		}
-
-		fmt.Println(customer.FirstName)
-	}
+	fmt.Println(n)
 }
